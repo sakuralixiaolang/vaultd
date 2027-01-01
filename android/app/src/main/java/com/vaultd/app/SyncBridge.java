@@ -199,6 +199,15 @@ public class SyncBridge {
         return state();
     }
 
+    /**
+     * 打开 139 网页版登录页，登录成功后自动把抓到的授权串回传给前端
+     * （window.onLogin139Auth(auth)）——不用再手动 F12 复制 Authorization。
+     */
+    @JavascriptInterface
+    public void webLogin139() {
+        act.startLogin139();
+    }
+
     static boolean hasMediaPermission(Context c) {
         if (Build.VERSION.SDK_INT >= 33) {
             return c.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED;

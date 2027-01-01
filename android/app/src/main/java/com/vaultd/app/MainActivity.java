@@ -48,6 +48,7 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE = 1001;
     private static final int REQ_MEDIA = 1002;
     private static final int REQ_DIR = 1003;
+    private static final int REQ_LOGIN139 = 1004;
 
     private WebView web;
     private ValueCallback<Uri[]> fileCallback;
@@ -360,9 +361,22 @@ public class MainActivity extends Activity {
         setContentView(box);
     }
 
+    /** 设置面板里的「网页登录自动获取」：应用内打开 139 网页版，登录后自动抓授权串。 */
+    void startLogin139() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    startActivityForResult(new Intent(MainActivity.this, Login139Activity.class), REQ_LOGIN139);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "打不开登录页：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
     /** 设置面板里的「添加文件夹」：拉起系统目录选择器，选完整棵目录递归备份。 */
-    void pickFolder() {
-        try {
+    void pickFolder() {        try {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                     | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
@@ -401,6 +415,16 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_LOGIN139) {
+            // 登录页抓到了授权串：交回前端填入表单并自动「保存并连接」
+            if (resultCode == RESULT_OK && data != null && web != null) {
+                String auth = data.getStringExtra(Login139Activity.EXTRA_AUTH);
+                if (auth != null && !auth.isEmpty()) {
+                    web.evaluateJavascript("(window.onLogin139Auth && window.onLogin139Auth(" + jsStr(auth) + "))", null);
+                }
+            }
+            return;
+        }
         if (requestCode == REQ_DIR) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 Uri uri = data.getData();

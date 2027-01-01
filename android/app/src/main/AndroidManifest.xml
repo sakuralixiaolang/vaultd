@@ -39,6 +39,13 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".Login139Activity"
+            android:exported="false"
+            android:label="登录中国移动云盘"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".SyncService"
             android:exported="false"

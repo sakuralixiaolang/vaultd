@@ -1814,6 +1814,31 @@ async function saveNative() {
 
 $("btnSaveCloud").addEventListener("click", () => { saveNative().catch(() => {}); });
 
+// ---- 网页登录自动获取 139 授权串（安卓：应用内 WebView 登录页，登录后原生回调） ----
+// 桌面浏览器里没有原生桥，这两个入口保持隐藏，仍用粘贴授权串 / 导入配置的方式。
+(function initLogin139() {
+  const btn = $("btnLogin139");
+  if (!btn) return;
+  const has = !!(window.Sync && typeof Sync.webLogin139 === "function");
+  $("login139Row").classList.toggle("hidden", !has);
+  $("login139Hint").classList.toggle("hidden", !has);
+  if (!has) return;
+  btn.addEventListener("click", () => {
+    $("cloudMsg").textContent = "请在打开的网页里登录…";
+    try { Sync.webLogin139(); } catch (e) { toast("打不开登录页：" + e.message); }
+  });
+})();
+window.onLogin139Auth = async function (auth) {
+  if (!auth) return;
+  $("fAuth").value = auth;
+  $("cloudMsg").textContent = "已获取授权串，正在连接…";
+  try {
+    await saveNative(); // 成功后 saveNative 会清空输入框、刷新状态并提示「已连接云端」
+  } catch (e) {
+    // saveNative 内部已经 toast 并把具体错误写进 cloudMsg
+  }
+};
+
 // ---- 配置导入：把 PC 导出的 vaultd-config.json 搬到这台设备 ----
 const KEY_RE = /^[0-9a-f]{64}$/i;
 

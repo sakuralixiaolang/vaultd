@@ -224,6 +224,17 @@ PC 端配置文件位置：Windows 为 `%APPDATA%\EncryptedVault\config.json`。
 1. **临时**：把 OpenList 的 `scheme.address` 从 `127.0.0.1` 改成 `0.0.0.0`（并在防火墙放行端口），App 内「接入设置」填电脑的局域网地址。注意这会把 OpenList 暴露到局域网。
 2. 模拟器联调时用 `http://10.0.2.2:5244/dav` 指向宿主机回环。
 
+#### 网页登录自动获取授权串（2027-01-02）
+
+以前授权串要手动来：电脑浏览器登录 `yun.139.com` → F12 → Network 里找一条请求 → 复制请求头 `Authorization: Basic` 后面那串 288 位 Base64 → 贴进 App。现在安卓端在「设置 → 云端连接 → 手动填写」里多了**「网页登录自动获取授权串」**按钮（仅安卓原生桥存在时显示，PC 浏览器里隐藏）：
+
+1. 点按钮，App 内弹出 `Login139Activity`：一个只加载 `https://yun.139.com/w/`（会跳到移动版 `/m/`）的 WebView，顶部有「清登录态」「关闭」。登录完全走官方网页（手机号 + 验证码等），App 不碰账号密码。
+2. 用户登录完成后，Activity 每 600 ms 用 `CookieManager.getCookie("https://yun.139.com")` 找 `authorization` cookie（同时在页面里用 `document.cookie` 兜底捞一次，防止个别 HttpOnly 差异），值先去掉可能的 `Basic ` 前缀 / 引号 / URL 编码，再按服务端 `splitAuth` 的规则本地校验（Base64 → `pc:账号:seg0|seg1|…|过期毫秒|token`，且过期时间在未来 60 秒之后）。不合格的旧 cookie 直接忽略、继续等。
+3. 校验通过后把授权串带回 `MainActivity` → `window.onLogin139Auth(auth)` → 自动填进表单并走原来的「保存并连接」（`POST /api/setup`）→ 成功后提示「已连接云端」并清空输入框。
+4. 已经登录过的话（WebView 里已有未过期的 `authorization`），点按钮会直接带回来，不用重新登；换账号/退出时点「清登录态」把 `yun.139.com` 与 `.139.com` 的 cookie 全部置过期再重新打开登录页。
+
+桥接接口：`window.Sync.webLogin139()`（JavascriptInterface，无返回值），回调用全局 `window.onLogin139Auth(auth)`。
+
 ### 安卓端实测（2026-11-23，模拟器，与 PC 同一把密钥）
 
 | 项目 | 结果 |
