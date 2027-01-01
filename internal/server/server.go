@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"vaultd/internal/cloud139"
 	"vaultd/internal/localcfg"
@@ -41,6 +42,11 @@ type Server struct {
 	v         *vault.Vault
 	vErr      error
 	lastRetry time.Time
+
+	// keyMismatch 表示云端 vault 里已经有东西，但当前主密钥把它们解成了乱码：
+	// 典型场景是卸载重装 App 后自动生成了新钥匙，再用「网页登录」连上云盘。
+	// 只有 UI 提示用，不参与任何权限判断。
+	keyMismatch bool
 
 	// ready 在首次建立密文库连接后关闭。网关先开始监听、先吐前端，
 	// 需要云端数据的接口再等它，冷启动就不用卡在“连云端”上。
@@ -90,6 +96,7 @@ func (s *Server) wantReconnect() bool {
 func (s *Server) reload(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.keyMismatch = false
 	if !s.cfg.Configured() {
 		if s.v != nil {
 			s.v.Close()
@@ -104,6 +111,41 @@ func (s *Server) reload(ctx context.Context) {
 		s.v.Close() // native 模式下旧实例占着进程内端点，必须释放
 	}
 	s.v, s.vErr = v, err
+	if err == nil && v != nil {
+		s.keyMismatch = detectKeyMismatch(ctx, v)
+	}
+}
+
+// detectKeyMismatch 判断「云端已经有文件，但当前主密钥解不开」。
+//
+// 主密钥不对时，rclone crypt 仍会把密文文件名"解密"成一段随机字节：里面有
+// 非法 UTF-8、U+FFFD 或控制字符（实测：根目录会冒出 <e@u&… 这样的条目）。
+// 正常的文件名不会长这样，所以根目录里只要有一条乱码名，就说明 vault 里存的是
+// 另一把钥匙加密的数据——这时列表看起来像是空的/一堆乱码，用户以为文件丢了。
+func detectKeyMismatch(ctx context.Context, v *vault.Vault) bool {
+	entries, err := v.List(ctx, "")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if garbledName(e.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// garbledName 判断一个解密出来的文件名是不是"乱码"（密钥不对的副产物）。
+func garbledName(name string) bool {
+	if name == "" || !utf8.ValidString(name) || strings.ContainsRune(name, utf8.RuneError) {
+		return true
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) Routes() http.Handler {
@@ -191,7 +233,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.waitReady(r.Context())
 	s.mu.RLock()
-	v, vErr := s.v, s.vErr
+	v, vErr, km := s.v, s.vErr, s.keyMismatch
 	s.mu.RUnlock()
 	resp := map[string]any{
 		"configured":      s.cfg.Configured(),
@@ -201,6 +243,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"remote_path":     s.cfg.RemotePath,
 		"chunk_size":      s.cfg.ChunkSize,
 		"vault_ready":     v != nil,
+		// key_mismatch：云端 vault 里已有旧文件，但当前主密钥解不开（多为重装后换了新钥匙）。
+		"key_mismatch": km,
 	}
 	if vErr != nil {
 		resp["vault_error"] = vErr.Error()
@@ -232,11 +276,12 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	// .vthumbs 是同步时生成的云端小图仓库，属于内部数据，界面上当它不存在。
+	// .vthumbs 是同步时生成的云端小图仓库，属于内部数据，界面上当它不存在；
+	// 主密钥对不上时解出来的乱码名（garbledName）也不展示，改由 key_mismatch 提示引导。
 	if len(entries) > 0 {
 		kept := entries[:0]
 		for _, e := range entries {
-			if e.Name == vthumbDir {
+			if e.Name == vthumbDir || garbledName(e.Name) {
 				continue
 			}
 			kept = append(kept, e)

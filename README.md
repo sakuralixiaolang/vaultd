@@ -235,6 +235,14 @@ PC 端配置文件位置：Windows 为 `%APPDATA%\EncryptedVault\config.json`。
 
 桥接接口：`window.Sync.webLogin139()`（JavascriptInterface，无返回值），回调用全局 `window.onLogin139Auth(auth)`。
 
+#### 重装后"文件全没了"的防呆提示（2027-01-02）
+
+卸载 App 会把 App 私有的 `config.json`（主密钥 + 盐）一起删掉，重装首启自动生成一把新钥匙；「网页登录自动获取授权串」只补回云盘登录授权，不带回旧钥匙，于是 rclone crypt 解不开旧密文、列表看起来像空的（旧文件其实都还在云端）。现在服务端每次建立连接后（`reload()`）做一次密钥不匹配检测（`detectKeyMismatch`）：
+
+1. 取根目录 `v.List(ctx, "")`：主密钥不对时 rclone crypt 会把密文文件名"解"成随机字节（非法 UTF-8、U+FFFD、控制字符，实测根目录会冒出 `<e@u&…` 这样的条目）；只要出现这种乱码名（`garbledName`）就判定 `key_mismatch=true`。正常的中文 / emoji / 标点文件名不会误判（见 `internal/server/mismatch_test.go`）。
+2. `GET /api/status` 增加 `key_mismatch` 字段；`/api/list` 把乱码名条目直接过滤掉，不把乱码瓦片放到界面上。
+3. 前端在主界面顶部（文件面板上方）显示黄色提示条「**云端已有旧文件，但当前主密钥解不开它们**」，按钮「去导入旧配置」直达 设置 → 云端连接 → 配置搬家；空目录文案同步改成"请按上方提示导入旧配置，或填回旧的主密钥与盐"，主按钮改成「仍然上传新文件」防止误操作。导入旧配置（或填回旧的主密钥与盐）重新连接后提示自动消失，旧文件恢复可见。
+
 ### 安卓端实测（2026-11-23，模拟器，与 PC 同一把密钥）
 
 | 项目 | 结果 |

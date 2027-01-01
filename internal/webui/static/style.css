@@ -569,6 +569,17 @@ main {
   border-left: 3px solid var(--accent); background: var(--panel); box-shadow: var(--shadow);
 }
 .syncbar.hidden { display: none; }
+
+/* 主密钥对不上云端旧密文时的防呆提示条（在 <main> 顶部，跟随内容宽度） */
+.keywarn {
+  border: 1px solid rgba(245,158,11,.55); border-left: 4px solid var(--warn);
+  border-radius: 14px; background: rgba(245,158,11,.12);
+  padding: 12px 14px; display: grid; gap: 6px;
+}
+.keywarn.hidden { display: none; }
+.keywarn b { font-size: 13px; color: var(--warn); }
+.keywarn p { margin: 0; font-size: 12px; line-height: 1.6; color: var(--text); }
+.keywarn .action-row { margin: 2px 0 0; }
 .syncbar .spin {
   flex: none; width: 16px; height: 16px; border-radius: 50%;
   border: 2px solid var(--line-strong); border-top-color: var(--accent);

@@ -50,6 +50,13 @@
 </div>
 
 <main>
+  <div id="keyWarn" class="keywarn hidden" role="alert">
+    <b>云端已有旧文件，但当前主密钥解不开它们</b>
+    <p id="keyWarnText">检测到云端已有旧文件，但当前的主密钥解不开（卸载重装 App 或换了新钥匙后很常见）。如果这是你以前上传的：请导入旧配置，或在「手动填写 → 高级」里填回旧的主密钥与盐。</p>
+    <div class="action-row">
+      <button id="btnKeyWarnFix" class="primary tap">去导入旧配置</button>
+    </div>
+  </div>
   <section class="panel library">
     <div class="lib-head">
       <div class="lib-title">

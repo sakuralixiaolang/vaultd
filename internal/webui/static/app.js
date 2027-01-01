@@ -385,6 +385,14 @@ function applyStatus(s) {
   syncModalState();
   if (s.vault_error) $("setupMsg").textContent = "连接失败：" + s.vault_error;
 
+  // 云端已有旧密文但当前主密钥解不开（典型：卸载重装后自动换了新钥匙）→ 顶部防呆提示条
+  const km = !!(s.key_mismatch && s.vault_ready);
+  const kmChanged = state.keyMismatch !== km;
+  state.keyMismatch = km;
+  const kw = $("keyWarn");
+  if (kw) kw.classList.toggle("hidden", !km);
+  if (kmChanged && $("list") && !$("list").querySelector(".boot-hint")) renderList();
+
 
   // 接入方式：全新设备（还没配置）默认就是内置直连；老的外部 WebDAV 配置则沿用 WebDAV。
   // 用户可以在设置面板里手动切换，切换只影响表单展示，保存哪个表单就写哪种 backend。
@@ -563,6 +571,7 @@ function sortedEntries() {
 function renderKey() {
   return [
     state.cwd, state.view, state.sort, state.filter,
+    state.keyMismatch ? "km" : "",
     state.entries.length,
     state.entries.map((e) => e.path + "|" + e.size + "|" + (e.mod_time || "")).join("\n"),
   ].join("#");
@@ -588,9 +597,13 @@ function renderList(force) {
     empty.className = "empty";
     empty.style.gridColumn = "1 / -1";
     const filtered = state.filter !== "all";
+    const km = !!state.keyMismatch;
+    const emptyText = filtered ? "这个分类下还没有文件"
+      : km ? "云端有旧文件，但当前主密钥解不开它们。请按上方提示导入旧配置，或填回旧的主密钥与盐。"
+      : "这里是空的，可以上传照片、视频或任意文件";
     empty.innerHTML = `<div class="big">${filtered ? "🗂️" : "🗂️"}</div>
-      <p>${filtered ? "这个分类下还没有文件" : "这里是空的，可以上传照片、视频或任意文件"}</p>
-      <button class="primary tap" id="btnEmptyUp">${filtered ? "上传到当前目录" : "上传第一个文件"}</button>`;
+      <p>${emptyText}</p>
+      <button class="primary tap" id="btnEmptyUp">${filtered ? "上传到当前目录" : km ? "仍然上传新文件" : "上传第一个文件"}</button>`;
     box.appendChild(empty);
     $("btnEmptyUp").addEventListener("click", () => openUpload(true));
     return;
@@ -1684,6 +1697,14 @@ function renderSetupFiles() {
   }
 }
 $("btnSetup").addEventListener("click", () => openSetup());
+$("btnKeyWarnFix").addEventListener("click", () => {
+  openSetup("connect");
+  // 等设置面板显示后再滚到「配置搬家」卡片，导入按钮一眼可见
+  setTimeout(() => {
+    const card = $("transferBox") || $("btnImportCfg");
+    if (card) card.scrollIntoView({ block: "center" });
+  }, 60);
+});
 $("btnSetupClose").addEventListener("click", closeSetup);
 $("btnSetupBrowse").addEventListener("click", () => {
   closeSetup();
