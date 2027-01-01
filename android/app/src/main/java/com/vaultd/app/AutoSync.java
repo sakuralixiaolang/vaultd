@@ -734,6 +734,9 @@ public final class AutoSync {
         if (next.add(key)) SyncPrefs.p(ctx).edit().putStringSet(VTHUMB_MARK, next).apply();
     }
 
+    /** 已经确保存在的 .vthumbs 分片目录（进程内记住，省掉每次上传前的 MKCOL 往返）。 */
+    private static final Set<String> VTHUMB_DIRS = ConcurrentHashMap.newKeySet();
+
     /** 生成 512px 小图并上传；已经传过（本地有标记）就直接跳过。 */
     private static boolean putVThumb(String base, String token, String remote, Item it, Context ctx)
             throws Exception {
@@ -741,7 +744,13 @@ public final class AutoSync {
         if (key.isEmpty() || vthumbMarked(ctx, key)) return false;
         byte[] jpeg = vthumbJpeg(ctx, it.uri);
         if (jpeg == null || jpeg.length < 256) return false;
-        String path = VTHUMB_DIR + "/" + key + ".jpg";
+        // 按 key 前两位分片，和服务端 vthumbPath 保持同一套路径
+        String shard = VTHUMB_DIR + "/" + key.substring(0, 2);
+        if (!VTHUMB_DIRS.contains(shard)) {
+            ensureDir(base, token, shard);
+            VTHUMB_DIRS.add(shard);
+        }
+        String path = shard + "/" + key + ".jpg";
         String url = base + "/api/upload?path=" + URLEncoder.encode(path, "UTF-8")
                 + "&mtime=" + (System.currentTimeMillis() / 1000L) + "&t=" + token;
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();

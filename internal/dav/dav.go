@@ -80,9 +80,15 @@ func (s *Server) invalidate(path string) {
 }
 
 // list 带 15 秒缓存；写操作后失效，避免“刚写的看不见”。
+// .vthumbs 是只增不改的缩略图仓库（写入时 PUT/MKCOL 都会失效对应目录），
+// 缓存放到 10 分钟，省得翻相册时每 15 秒把整个小图目录重列一遍。
 func (s *Server) list(ctx context.Context, path, id string) ([]cloud139.File, error) {
+	ttl := 15 * time.Second
+	if path == "/.vthumbs" || strings.HasPrefix(path, "/.vthumbs/") {
+		ttl = 10 * time.Minute
+	}
 	s.mu.Lock()
-	if e, ok := s.cache[path]; ok && time.Since(e.loaded) < 15*time.Second {
+	if e, ok := s.cache[path]; ok && time.Since(e.loaded) < ttl {
 		s.mu.Unlock()
 		return e.list, nil
 	}

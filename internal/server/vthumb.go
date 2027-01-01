@@ -21,7 +21,9 @@ import (
 // 40KB 的 512px 小图传上去，任何设备（包括重装 App、换手机、PC 端）打开相册
 // 都只需要下几 KB。
 //
-// 它们集中放在根目录的 .vthumbs 下，用「路径的 SHA1」当文件名：
+// 它们集中放在根目录的 .vthumbs 下，用「路径的 SHA1」当文件名，并按前两位十六进制
+// 分成 256 个子目录：139 的列目录是 100 条一页的顺序请求，几千张照片如果平铺在
+// 同一个目录里，每次查一张小图都要翻几十页，所以散开存。
 // 不污染相册目录、不在界面上出现，改动照片名也只是退回下原图，不会出错。
 const (
 	vthumbDir      = ".vthumbs"
@@ -36,7 +38,8 @@ func vthumbKey(remote string) string {
 }
 
 func vthumbPath(remote string) string {
-	return vthumbDir + "/" + vthumbKey(remote) + ".jpg"
+	k := vthumbKey(remote)
+	return vthumbDir + "/" + k[:2] + "/" + k + ".jpg"
 }
 
 // readVThumb 取云端小图。不存在时返回 errNoVThumb，调用方退回下原图。
