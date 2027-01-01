@@ -380,11 +380,15 @@
         <div class="card-head">
           <div>
             <h3>预览缓存</h3>
-            <p class="sub">打开过的图片原图会加密存在本机，第二次打开不再走云端；超出上限自动清理最久没看的。</p>
+            <p class="sub">缩略图和打开过的原图都加密存在本机，第二次打开不再走云端；超出上限自动清理最久没看的。</p>
           </div>
         </div>
         <div class="setting-row">
-          <span class="sr-t"><b>已用空间</b><em id="cacheStat">正在读取…</em></span>
+          <span class="sr-t"><b>缩略图</b><em id="cacheStatThumb">正在读取…</em></span>
+          <span class="sr-t"><b>原图</b><em id="cacheStatPreview">正在读取…</em></span>
+        </div>
+        <div class="setting-row">
+          <span class="sr-t"><b>合计</b><em id="cacheStat">正在读取…</em></span>
           <button id="btnCacheClear" class="pill tap">清理缓存</button>
         </div>
       </div>

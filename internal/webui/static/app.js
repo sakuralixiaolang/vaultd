@@ -577,7 +577,7 @@ function renderList(force) {
   const box = $("list");
   box.className = "album" + (state.view === "list" ? " list-mode" : "");
   box.innerHTML = "";
-  vidThumbBudget = 24; // 每次重绘重置：视频抽帧有网络+解码成本，超量只留图标
+  resetVideoThumbs(); // 每次重绘重置：视频抽帧有网络+解码成本，超量只留图标
   $("btnGrid").classList.toggle("on", state.view === "grid");
   $("btnList").classList.toggle("on", state.view === "list");
   renderFilters();
@@ -728,10 +728,49 @@ function fallbackGlyph(name) {
 // 注意：不能只 seek 后直接丢进格子——部分 WebView（尤其软件渲染）只解码不合成，
 // 屏幕上会留一块黑；所以这里用「静音自动播放 → 拿到一帧立刻暂停 → 画进 canvas」，
 // 画出来的像素是确定的。
-let vidThumbBudget = 24;
+let vidThumbBudget = 12;
+let vidGen = 0;
+let vidActive = 0;
+const vidQueue = [];
+const VID_CONCURRENCY = 2;
+
+// 每次重绘都换代：上一屏排队中的抽帧直接作废，别让已经滚走的格子继续抢解码器。
+function resetVideoThumbs() {
+  vidGen++;
+  vidThumbBudget = 12;
+  vidQueue.length = 0;
+}
+
+function pumpVideoThumbs() {
+  while (vidActive < VID_CONCURRENCY && vidQueue.length) {
+    const job = vidQueue.shift();
+    if (job.gen !== vidGen) continue;
+    vidActive++;
+    let freed = false;
+    const release = () => {
+      if (freed) return;
+      freed = true;
+      vidActive--;
+      pumpVideoThumbs();
+    };
+    job.run(release);
+  }
+}
+
 function attachVideoThumb(host, e, cls) {
   if (!host || vidThumbBudget <= 0) return;
   vidThumbBudget--;
+  const gen = vidGen;
+  vidQueue.push({
+    gen,
+    run: (release) => {
+      try { startVideoThumb(host, e, cls, release); } catch (_) { release(); }
+    },
+  });
+  pumpVideoThumbs();
+}
+
+function startVideoThumb(host, e, cls, release) {
   const v = document.createElement("video");
   v.className = cls;
   v.muted = true;
@@ -764,6 +803,7 @@ function attachVideoThumb(host, e, cls) {
     v.removeAttribute("src");
     try { v.load(); } catch (_) {}
     v.remove(); // 解码器立刻放掉，一屏几十个视频不会一直占内存
+    release();
   };
 
   const grab = () => {
@@ -1663,17 +1703,23 @@ document.addEventListener("keydown", (ev) => {
 async function loadCacheStatus() {
   try {
     const c = await api("/api/cache/status");
-    const name = c.enabled ? fmtSize(c.bytes) + " / " + fmtSize(c.limit) + " · " + c.files + " 张" : "未启用";
-    $("cacheStat").textContent = name;
+    const line = (o) => (c.enabled && o ? `${fmtSize(o.bytes)} / ${fmtSize(o.limit)} · ${o.files} 个` : "未启用");
+    $("cacheStatThumb").textContent = line(c.thumb);
+    $("cacheStatPreview").textContent = line(c.preview);
+    $("cacheStat").textContent = c.enabled
+      ? `${fmtSize(c.bytes)} / ${fmtSize(c.limit)}`
+      : "未启用";
   } catch (err) {
     $("cacheStat").textContent = "读取失败：" + err.message;
+    $("cacheStatThumb").textContent = "—";
+    $("cacheStatPreview").textContent = "—";
   }
 }
 async function clearCache() {
-  showBusy("正在清理预览缓存…");
+  showBusy("正在清理缓存…");
   try {
     await api("/api/cache/clear", { method: "POST" });
-    toast("预览缓存已清空", "ok");
+    toast("缓存已清空（缩略图 + 原图）", "ok");
     await loadCacheStatus();
   } catch (err) {
     toast("清理失败：" + err.message);

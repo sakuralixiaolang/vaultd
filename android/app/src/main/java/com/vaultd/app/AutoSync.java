@@ -66,6 +66,7 @@ public final class AutoSync {
         String album;
         long size;
         long mtime;
+        boolean video;
     }
 
     private AutoSync() {}
@@ -102,6 +103,8 @@ public final class AutoSync {
             List<Item> items = scan(ctx, full);
             Map<String, Set<String>> remote = new HashMap<>();
             Map<String, List<Item>> todoByDir = new LinkedHashMap<>();
+            // 远端已经有、但还没配缩略图的老照片：本轮顺手补一批，相册翻起来才快
+            Map<String, Item> backfill = new LinkedHashMap<>();
             int total = 0;
             for (Item it : items) {
                 // 云端按「相册名」分子文件夹，保留手机上原来的相册结构。
@@ -114,6 +117,9 @@ public final class AutoSync {
                 }
                 if (names.contains(it.name)) {
                     r.skipped++;
+                    if (!it.video && it.size >= VTHUMB_MIN_SRC) {
+                        backfill.put(folder + "/" + it.name, it);
+                    }
                     continue;
                 }
                 // 同一轮里也可能重名，先去重，失败时再放开重试。
@@ -171,6 +177,8 @@ public final class AutoSync {
             r.failed = failCount.get();
             if (!firstErr.get().isEmpty()) r.msg = firstErr.get();
             int finished = done.get();
+            // 老照片补小图：放在照片传完之后串行跑，不跟上传抢带宽
+            int vtDone = backfillVThumbs(ctx, base, token, backfill, finished, total);
             SyncPrefs.setLastScanMark(ctx, System.currentTimeMillis());
             SyncPrefs.setLastRun(ctx, System.currentTimeMillis());
             r.ok = r.failed == 0;
@@ -179,6 +187,7 @@ public final class AutoSync {
             String folders = FolderSync.run(ctx, base, token);
             String errNote = (r.failed > 0 && !firstErr.get().isEmpty()) ? " · " + firstErr.get() : "";
             r.msg = "上传 " + r.uploaded + " · 跳过 " + r.skipped + (r.failed > 0 ? " · 失败 " + r.failed : "")
+                    + (vtDone > 0 ? " · 补缩略图 " + vtDone : "")
                     + errNote
                     + (extra.isEmpty() ? "" : " · " + extra)
                     + (folders.isEmpty() ? "" : " · " + folders);
@@ -286,6 +295,7 @@ public final class AutoSync {
                     it.album = album;
                     it.size = size;
                     it.mtime = mt > 0 ? mt : System.currentTimeMillis() / 1000L;
+                    it.video = "video".equals(t);
                     out.add(it);
                 }
             } catch (Exception ignore) {
@@ -667,6 +677,155 @@ public final class AutoSync {
         int code = conn.getResponseCode();
         drain(conn);
         if (code < 200 || code >= 300) throw new RuntimeException("上传 HTTP " + code);
+        // 照片本体已经上云了，顺手把 512px 小图也传一份（失败不影响同步结果）
+        if (!it.video && it.size >= VTHUMB_MIN_SRC) {
+            try {
+                putVThumb(base, token, remote, it, ctx);
+            } catch (Throwable ignore) {
+            }
+        }
+    }
+
+    // ---------------- 云端缩略图（.vthumbs） ----------------
+    //
+    // 密文库里的文件名是密文，139 云端认不出哪张是图片，所以列表接口永远给不出
+    // 缩略图：看一屏照片就得先下几百兆原图。手机这边原图本来就在手上，同步时
+    // 顺手压一张 512px、40KB 左右的小图传进 .vthumbs，任何设备打开相册都只下几 KB。
+
+    private static final String VTHUMB_DIR = ".vthumbs";
+    private static final int VTHUMB_SIDE = 512;
+    private static final int VTHUMB_QUALITY = 76;
+    /** 200KB 以下的原图本来下得就快，不值得再传一张小图。 */
+    private static final long VTHUMB_MIN_SRC = 200L * 1024;
+    /** 每轮最多补多少张老照片的小图，避免一轮同步跑太久。 */
+    private static final int VTHUMB_BACKFILL_MAX = 150;
+    private static final String VTHUMB_MARK = "vthumb_done";
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
+
+    /** 和服务端 vthumbKey 一致：路径的 SHA-1（去掉首尾斜杠）。 */
+    static String vthumbKey(String remote) {
+        String p = remote == null ? "" : remote;
+        int a = 0, b = p.length();
+        while (a < b && p.charAt(a) == '/') a++;
+        while (b > a && p.charAt(b - 1) == '/') b--;
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-1");
+            byte[] d = md.digest(p.substring(a, b).getBytes("UTF-8"));
+            char[] out = new char[d.length * 2];
+            for (int i = 0; i < d.length; i++) {
+                int v = d[i] & 0xff;
+                out[i * 2] = HEX[v >>> 4];
+                out[i * 2 + 1] = HEX[v & 0x0f];
+            }
+            return new String(out);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static boolean vthumbMarked(Context ctx, String key) {
+        Set<String> s = SyncPrefs.p(ctx).getStringSet(VTHUMB_MARK, null);
+        return s != null && s.contains(key);
+    }
+
+    private static void vthumbMark(Context ctx, String key) {
+        Set<String> s = SyncPrefs.p(ctx).getStringSet(VTHUMB_MARK, null);
+        Set<String> next = s == null ? new HashSet<String>() : new HashSet<>(s);
+        if (next.add(key)) SyncPrefs.p(ctx).edit().putStringSet(VTHUMB_MARK, next).apply();
+    }
+
+    /** 生成 512px 小图并上传；已经传过（本地有标记）就直接跳过。 */
+    private static boolean putVThumb(String base, String token, String remote, Item it, Context ctx)
+            throws Exception {
+        String key = vthumbKey(remote);
+        if (key.isEmpty() || vthumbMarked(ctx, key)) return false;
+        byte[] jpeg = vthumbJpeg(ctx, it.uri);
+        if (jpeg == null || jpeg.length < 256) return false;
+        String path = VTHUMB_DIR + "/" + key + ".jpg";
+        String url = base + "/api/upload?path=" + URLEncoder.encode(path, "UTF-8")
+                + "&mtime=" + (System.currentTimeMillis() / 1000L) + "&t=" + token;
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setRequestMethod("PUT");
+        conn.setDoOutput(true);
+        conn.setFixedLengthStreamingMode(jpeg.length);
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(120000);
+        try {
+            OutputStream out = conn.getOutputStream();
+            out.write(jpeg);
+            out.flush();
+            out.close();
+        } catch (Exception e) {
+            drain(conn);
+            throw e;
+        }
+        int code = conn.getResponseCode();
+        drain(conn);
+        if (code < 200 || code >= 300) throw new RuntimeException("小图 HTTP " + code);
+        vthumbMark(ctx, key);
+        return true;
+    }
+
+    /** 交给系统解码器出 512px 的位图（inSampleSize 由它自己算），再压成 JPEG。 */
+    private static byte[] vthumbJpeg(Context ctx, Uri uri) {
+        Bitmap bmp = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                bmp = ctx.getContentResolver().loadThumbnail(uri, new Size(VTHUMB_SIDE, VTHUMB_SIDE), null);
+            } else {
+                bmp = MediaStore.Images.Thumbnails.getThumbnail(ctx.getContentResolver(),
+                        ContentUris.parseId(uri), MediaStore.Images.Thumbnails.MINI_KIND, null);
+            }
+            if (bmp == null) return null;
+            if (bmp.getWidth() > VTHUMB_SIDE || bmp.getHeight() > VTHUMB_SIDE) {
+                float s = (float) VTHUMB_SIDE / Math.max(bmp.getWidth(), bmp.getHeight());
+                Bitmap scaled = Bitmap.createScaledBitmap(bmp,
+                        Math.max(1, Math.round(bmp.getWidth() * s)),
+                        Math.max(1, Math.round(bmp.getHeight() * s)), true);
+                if (scaled != bmp) {
+                    bmp.recycle();
+                    bmp = scaled;
+                }
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream(64 * 1024);
+            bmp.compress(Bitmap.CompressFormat.JPEG, VTHUMB_QUALITY, out);
+            return out.toByteArray();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (bmp != null) bmp.recycle();
+        }
+    }
+
+    /** 给远端早就存在的照片补小图，串行执行，单轮有上限。 */
+    private static int backfillVThumbs(Context ctx, String base, String token,
+                                       Map<String, Item> pending, int done, int total) {
+        if (pending == null || pending.isEmpty()) return 0;
+        int ok = 0;
+        boolean dirReady = false;
+        int tried = 0;
+        for (Map.Entry<String, Item> e : pending.entrySet()) {
+            if (tried >= VTHUMB_BACKFILL_MAX) break;
+            String key = vthumbKey(e.getKey());
+            if (key.isEmpty() || vthumbMarked(ctx, key)) continue;
+            if (!dirReady) {
+                try {
+                    ensureDir(base, token, VTHUMB_DIR);
+                    dirReady = true;
+                } catch (Exception ex) {
+                    return 0;
+                }
+            }
+            tried++;
+            if (tried % 5 == 1) {
+                SyncPrefs.setProgress(ctx, true, done, total, "补缩略图 " + tried + "/" + VTHUMB_BACKFILL_MAX);
+            }
+            try {
+                if (putVThumb(base, token, e.getKey(), e.getValue(), ctx)) ok++;
+            } catch (Throwable ignore) {
+            }
+        }
+        return ok;
     }
 
     private static HttpURLConnection open(String url, String method) throws Exception {

@@ -46,11 +46,18 @@ type Server struct {
 	// 需要云端数据的接口再等它，冷启动就不用卡在“连云端”上。
 	ready chan struct{}
 
-	cache *previewCache
+	cache  *diskCache // 解密后的原图预览
+	thumbs *diskCache // 缩略图基准图，网格/列表共用
 }
 
 func New(cfg *localcfg.Config, token string) *Server {
-	s := &Server{cfg: cfg, token: token, ready: make(chan struct{}), cache: newPreviewCache(cfg.MasterKey)}
+	s := &Server{
+		cfg:    cfg,
+		token:  token,
+		ready:  make(chan struct{}),
+		cache:  newPreviewCache(cfg.MasterKey),
+		thumbs: newThumbCache(cfg.MasterKey),
+	}
 	go func() {
 		s.reload(context.Background())
 		close(s.ready)
@@ -224,6 +231,17 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, err)
 		return
+	}
+	// .vthumbs 是同步时生成的云端小图仓库，属于内部数据，界面上当它不存在。
+	if len(entries) > 0 {
+		kept := entries[:0]
+		for _, e := range entries {
+			if e.Name == vthumbDir {
+				continue
+			}
+			kept = append(kept, e)
+		}
+		entries = kept
 	}
 	writeJSON(w, map[string]any{"path": "/" + vaultPath(dir), "entries": entries})
 }
@@ -472,7 +490,14 @@ func (s *Server) handleCacheStatus(w http.ResponseWriter, r *http.Request) {
 	if s.cache != nil {
 		used, files, limit = s.cache.stats()
 	}
-	writeJSON(w, map[string]any{"enabled": s.cache != nil, "bytes": used, "files": files, "limit": limit})
+	thumbUsed, thumbFiles, thumbLimit := s.thumbs.stats()
+	writeJSON(w, map[string]any{
+		"enabled": s.cache != nil || s.thumbs != nil,
+		// 三个旧字段保留给老前端：总量按两层合计，一眼能看出占了多少空间。
+		"bytes": used + thumbUsed, "files": files + thumbFiles, "limit": limit + thumbLimit,
+		"preview": map[string]any{"bytes": used, "files": files, "limit": limit},
+		"thumb":   map[string]any{"bytes": thumbUsed, "files": thumbFiles, "limit": thumbLimit},
+	})
 }
 
 func (s *Server) handleCacheClear(w http.ResponseWriter, r *http.Request) {
@@ -480,14 +505,24 @@ func (s *Server) handleCacheClear(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.cache == nil {
+	if s.cache == nil && s.thumbs == nil {
 		writeJSON(w, map[string]any{"ok": true})
 		return
 	}
-	if err := s.cache.clear(); err != nil {
+	// 两层一起清：用户点「清理缓存」不会希望还剩一半缩略图占着空间。
+	err := s.cache.clear()
+	if e := s.thumbs.clear(); err == nil {
+		err = e
+	}
+	if err != nil {
 		writeErr(w, err)
 		return
 	}
+	// 内存层也一起丢掉，否则清完还是命中旧数据。
+	thumbStore.Lock()
+	thumbStore.items = map[string]*thumbEntry{}
+	thumbStore.bytes = 0
+	thumbStore.Unlock()
 	writeJSON(w, map[string]any{"ok": true})
 }
 

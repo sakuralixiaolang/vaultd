@@ -16,31 +16,42 @@ import (
 	"time"
 )
 
-// previewCache 是「解密后原图」的加密落盘缓存。
+// diskCache 是「解密后数据」的加密落盘缓存，缩略图和原图预览各用一份。
 //
 // 为什么不能直接把 /api/stream 改成 max-age：那样解密后的照片会以明文
-// 落进 WebView 的 HTTP 缓存。这里仍然是 no-store，但网关自己把读到的原图
+// 落进 WebView 的 HTTP 缓存。这里仍然是 no-store，但网关自己把读到的内容
 // 用主密钥派生的 AES-GCM 密钥重新加密后写到 App 私有目录，第二次打开同一张
-// 照片只需本机解密，不再走云端。容量按 LRU 清理，默认 512 MiB。
-const previewCacheLimit = 512 << 20
-const previewCacheMaxFile = 32 << 20
+// 照片只需本机解密，不再走云端。容量按 LRU 清理。
+const (
+	previewCacheLimit   = 512 << 20
+	previewCacheMaxFile = 32 << 20
+	// 缩略图是纯派生的，丢了能重算，容量给小一点；但必须落盘，
+	// 否则每次冷启动都要把几百张原图重新下一次再解码。
+	thumbCacheLimit   = 192 << 20
+	thumbCacheMaxFile = 1 << 20
+	// 两种缓存目录都放在 os.TempDir() 下：安卓上它已被指到 App 私有 files/tmp。
+	cacheKindPreview = "preview-cache"
+	cacheKindThumb   = "thumb-cache"
+)
 
-type previewCache struct {
-	dir string
-	key [32]byte
-	max int64
-	mu  sync.Mutex
+type diskCache struct {
+	dir     string
+	key     [32]byte
+	max     int64
+	maxFile int64
+	mu      sync.Mutex
 }
 
-func newPreviewCache(masterKey string) *previewCache {
-	dir := filepath.Join(os.TempDir(), "preview-cache")
+func newDiskCache(kind, masterKey string, limit, maxFile int64) *diskCache {
+	dir := filepath.Join(os.TempDir(), kind)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil
 	}
-	c := &previewCache{
-		dir: dir,
-		key: sha256.Sum256([]byte("vaultd-preview-cache:" + masterKey)),
-		max: previewCacheLimit,
+	c := &diskCache{
+		dir:     dir,
+		key:     sha256.Sum256([]byte("vaultd-" + kind + ":" + masterKey)),
+		max:     limit,
+		maxFile: maxFile,
 	}
 	c.mu.Lock()
 	c.pruneLocked()
@@ -48,12 +59,23 @@ func newPreviewCache(masterKey string) *previewCache {
 	return c
 }
 
-func (c *previewCache) path(key string) string {
+func newPreviewCache(masterKey string) *diskCache {
+	return newDiskCache(cacheKindPreview, masterKey, previewCacheLimit, previewCacheMaxFile)
+}
+
+func newThumbCache(masterKey string) *diskCache {
+	return newDiskCache(cacheKindThumb, masterKey, thumbCacheLimit, thumbCacheMaxFile)
+}
+
+func (c *diskCache) path(key string) string {
 	sum := sha256.Sum256([]byte(key))
 	return filepath.Join(c.dir, hex.EncodeToString(sum[:20])+".bin")
 }
 
-func (c *previewCache) get(key string) ([]byte, bool) {
+func (c *diskCache) get(key string) ([]byte, bool) {
+	if c == nil {
+		return nil, false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p := c.path(key)
@@ -62,20 +84,12 @@ func (c *previewCache) get(key string) ([]byte, bool) {
 		return nil, false
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, previewCacheMaxFile+64))
+	b, err := io.ReadAll(io.LimitReader(f, c.maxFile+64))
 	if err != nil || len(b) < 13 {
 		_ = os.Remove(p)
 		return nil, false
 	}
-	block, err := aes.NewCipher(c.key[:])
-	if err != nil {
-		return nil, false
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, false
-	}
-	plain, err := gcm.Open(nil, b[:gcm.NonceSize()], b[gcm.NonceSize():], nil)
+	plain, err := c.open(b)
 	if err != nil {
 		_ = os.Remove(p)
 		return nil, false
@@ -86,8 +100,23 @@ func (c *previewCache) get(key string) ([]byte, bool) {
 	return plain, true
 }
 
-func (c *previewCache) put(key string, data []byte) {
-	if len(data) == 0 || len(data) > previewCacheMaxFile {
+func (c *diskCache) open(sealed []byte) ([]byte, error) {
+	block, err := aes.NewCipher(c.key[:])
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(sealed) < gcm.NonceSize() {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return gcm.Open(nil, sealed[:gcm.NonceSize()], sealed[gcm.NonceSize():], nil)
+}
+
+func (c *diskCache) put(key string, data []byte) {
+	if c == nil || len(data) == 0 || int64(len(data)) > c.maxFile {
 		return
 	}
 	block, err := aes.NewCipher(c.key[:])
@@ -127,7 +156,7 @@ func (c *previewCache) put(key string, data []byte) {
 	c.pruneLocked()
 }
 
-func (c *previewCache) pruneLocked() {
+func (c *diskCache) pruneLocked() {
 	ents, err := os.ReadDir(c.dir)
 	if err != nil {
 		return
@@ -165,7 +194,24 @@ func (c *previewCache) pruneLocked() {
 	}
 }
 
-func (c *previewCache) stats() (bytes, files, limit int64) {
+// drop 删除一条坏数据（解密失败、基准图解不开），下次重新生成。
+func (c *diskCache) drop(key string) error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	err := os.Remove(c.path(key))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (c *diskCache) stats() (bytes, files, limit int64) {
+	if c == nil {
+		return 0, 0, 0
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ents, err := os.ReadDir(c.dir)
@@ -185,7 +231,10 @@ func (c *previewCache) stats() (bytes, files, limit int64) {
 	return total, files, c.max
 }
 
-func (c *previewCache) clear() error {
+func (c *diskCache) clear() error {
+	if c == nil {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ents, err := os.ReadDir(c.dir)
