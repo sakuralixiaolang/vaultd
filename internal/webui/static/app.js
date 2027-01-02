@@ -935,6 +935,7 @@ function updateSelUI() {
   $("selBar").classList.toggle("hidden", !on);
   $("selCount").textContent = "已选 " + state.selected.size + " 项";
   $("btnMoveSel").disabled = !state.selected.size;
+  $("btnDownSel").disabled = !state.selected.size;
   $("btnRenameSel").disabled = state.selected.size !== 1;
   $("btnDeleteSel").disabled = !state.selected.size;
   $("btnSelect").classList.toggle("on", on);
@@ -1004,6 +1005,36 @@ async function moveSelected() {
   await loadList({ force: true }).catch(() => {});
   if (fails.length) toast("有 " + fails.length + " 项没移成：" + fails[0]);
   else toast("已移动 " + todo.length + " 项", "ok");
+}
+
+async function downloadSelected() {
+  const items = selectedEntries();
+  if (!items.length) return;
+  showBusy("正在准备打包…");
+  let info;
+  try {
+    // 先让服务端展开选中项（文件夹递归）拿一个短 id，再交给 <a download>：
+    // 安卓 DownloadListener 只认 GET 下载链接，几百个长路径塞不进 URL。
+    info = await api("/api/download/zip", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items: items.map((e) => ({ path: e.path, dir: !!e.dir })) }),
+    });
+  } catch (err) {
+    hideBusy();
+    toast("打包失败：" + err.message);
+    return;
+  }
+  hideBusy();
+  const a = document.createElement("a");
+  a.href = "/api/download/zip?id=" + encodeURIComponent(info.id);
+  a.download = info.name || "vaultd.zip";
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  exitSelect();
+  toast("已开始打包下载：" + info.files + " 个文件（" + fmtSize(info.bytes) + "），存到「下载」目录", "ok");
 }
 
 async function renameSelected() {
@@ -1115,6 +1146,7 @@ async function paintPicker(dir) {
   $("btnSelect").addEventListener("click", () => (state.selecting ? exitSelect() : enterSelect()));
   $("btnSelDone").addEventListener("click", exitSelect);
   $("btnMoveSel").addEventListener("click", moveSelected);
+  $("btnDownSel").addEventListener("click", downloadSelected);
   $("btnRenameSel").addEventListener("click", renameSelected);
   $("btnDeleteSel").addEventListener("click", deleteSelected);
 })();
@@ -1720,6 +1752,41 @@ document.addEventListener("keydown", (ev) => {
 });
 
 
+// 预览缓存容量上限可调：缩略图 / 原图各一份，选了就写进本机 config.json，立即按新上限淘汰。
+const CACHE_LIMIT_PRESETS = {
+  thumb: [64, 128, 192, 256, 384, 512],
+  preview: [128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096],
+};
+function fmtMB(v) {
+  return v >= 1024 ? (v % 1024 === 0 ? v / 1024 : (v / 1024).toFixed(1)) + " GB" : v + " MB";
+}
+function fillLimitSelect(sel, presets, mb) {
+  if (!sel || !mb) return;
+  const list = presets.includes(mb) ? presets : [...presets, mb].sort((a, b) => a - b);
+  sel.innerHTML = list.map((v) => `<option value="${v}">${fmtMB(v)}</option>`).join("");
+  sel.value = String(mb);
+}
+async function saveCacheLimit(kind, mb) {
+  if (!mb) return;
+  const body = kind === "thumb" ? { thumb_mb: mb } : { preview_mb: mb };
+  showBusy("正在调整缓存上限…");
+  try {
+    await api("/api/cache/limit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    toast((kind === "thumb" ? "缩略图" : "原图") + "缓存上限已改为 " + fmtMB(mb), "ok");
+  } catch (err) {
+    toast("调整失败：" + err.message);
+  } finally {
+    hideBusy();
+  }
+  await loadCacheStatus();
+}
+$("selThumbLimit").addEventListener("change", (ev) => saveCacheLimit("thumb", parseInt(ev.target.value, 10)));
+$("selPreviewLimit").addEventListener("change", (ev) => saveCacheLimit("preview", parseInt(ev.target.value, 10)));
+
 // 设置面板切成「接入 / 备份 / 界面」三页，避免一屏滚到底
 async function loadCacheStatus() {
   try {
@@ -1730,6 +1797,10 @@ async function loadCacheStatus() {
     $("cacheStat").textContent = c.enabled
       ? `${fmtSize(c.bytes)} / ${fmtSize(c.limit)}`
       : "未启用";
+    if (c.enabled) {
+      if (c.thumb && c.thumb.limit) fillLimitSelect($("selThumbLimit"), CACHE_LIMIT_PRESETS.thumb, Math.round(c.thumb.limit / (1 << 20)));
+      if (c.preview && c.preview.limit) fillLimitSelect($("selPreviewLimit"), CACHE_LIMIT_PRESETS.preview, Math.round(c.preview.limit / (1 << 20)));
+    }
   } catch (err) {
     $("cacheStat").textContent = "读取失败：" + err.message;
     $("cacheStatThumb").textContent = "—";

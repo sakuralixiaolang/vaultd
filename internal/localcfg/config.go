@@ -42,6 +42,11 @@ type Config struct {
 	ChunkSize string `json:"chunk_size"`
 	// 监听地址，默认 127.0.0.1:0（随机端口）
 	Listen string `json:"listen"`
+
+	// 本机预览缓存容量上限（MB）：缩略图与打开过的原图各一份，0 表示用默认值（192 / 512）。
+	// 只影响本机磁盘占用，属于设备本地偏好，不参与配置导出，也不影响云端数据。
+	ThumbCacheMB   int `json:"thumb_cache_mb,omitempty"`
+	PreviewCacheMB int `json:"preview_cache_mb,omitempty"`
 }
 
 func defaults() *Config {

@@ -32,7 +32,19 @@ const (
 	// 两种缓存目录都放在 os.TempDir() 下：安卓上它已被指到 App 私有 files/tmp。
 	cacheKindPreview = "preview-cache"
 	cacheKindThumb   = "thumb-cache"
+
+	// 容量上限可由用户在「设置 → 外观 → 预览缓存」里调（MB）。
+	cacheLimitMinMB = 32
+	cacheLimitMaxMB = 8192
 )
+
+// cacheLimitBytes 把配置里的 MB 值换算成字节；没配过（0）或负数用默认值。
+func cacheLimitBytes(mb int, def int64) int64 {
+	if mb <= 0 {
+		return def
+	}
+	return int64(mb) << 20
+}
 
 type diskCache struct {
 	dir     string
@@ -59,12 +71,23 @@ func newDiskCache(kind, masterKey string, limit, maxFile int64) *diskCache {
 	return c
 }
 
-func newPreviewCache(masterKey string) *diskCache {
-	return newDiskCache(cacheKindPreview, masterKey, previewCacheLimit, previewCacheMaxFile)
+func newPreviewCache(masterKey string, limit int64) *diskCache {
+	return newDiskCache(cacheKindPreview, masterKey, limit, previewCacheMaxFile)
 }
 
-func newThumbCache(masterKey string) *diskCache {
-	return newDiskCache(cacheKindThumb, masterKey, thumbCacheLimit, thumbCacheMaxFile)
+func newThumbCache(masterKey string, limit int64) *diskCache {
+	return newDiskCache(cacheKindThumb, masterKey, limit, thumbCacheMaxFile)
+}
+
+// setLimit 调整容量上限；调小后立即按 LRU 淘汰到上限的 90% 以内。
+func (c *diskCache) setLimit(limit int64) {
+	if c == nil || limit <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.max = limit
+	c.pruneLocked()
+	c.mu.Unlock()
 }
 
 func (c *diskCache) path(key string) string {

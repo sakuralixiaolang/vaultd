@@ -54,6 +54,10 @@ type Server struct {
 
 	cache  *diskCache // 解密后的原图预览
 	thumbs *diskCache // 缩略图基准图，网格/列表共用
+
+	// 批量下载：POST 生成打包计划拿短 id，GET /api/download/zip?id= 再流式打包。
+	zipMu    sync.Mutex
+	zipPlans map[string]*zipPlan
 }
 
 func New(cfg *localcfg.Config, token string) *Server {
@@ -61,8 +65,8 @@ func New(cfg *localcfg.Config, token string) *Server {
 		cfg:    cfg,
 		token:  token,
 		ready:  make(chan struct{}),
-		cache:  newPreviewCache(cfg.MasterKey),
-		thumbs: newThumbCache(cfg.MasterKey),
+		cache:  newPreviewCache(cfg.MasterKey, cacheLimitBytes(cfg.PreviewCacheMB, previewCacheLimit)),
+		thumbs: newThumbCache(cfg.MasterKey, cacheLimitBytes(cfg.ThumbCacheMB, thumbCacheLimit)),
 	}
 	go func() {
 		s.reload(context.Background())
@@ -168,6 +172,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/move", s.guard(s.handleMove))
 	mux.HandleFunc("/api/cache/status", s.guard(s.handleCacheStatus))
 	mux.HandleFunc("/api/cache/clear", s.guard(s.handleCacheClear))
+	mux.HandleFunc("/api/cache/limit", s.guard(s.handleCacheLimit))
+	mux.HandleFunc("/api/download/zip", s.guard(s.handleDownloadZip))
 	mux.HandleFunc("/api/config/export", s.guard(s.handleConfigExport))
 	mux.HandleFunc("/api/config/import", s.guard(s.handleConfigImport))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
@@ -531,18 +537,75 @@ func (s *Server) handleCacheStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	writeJSON(w, s.cacheStatusPayload())
+}
+
+// cacheStatusPayload 汇总两层缓存的用量与当前上限（上限可调，见 handleCacheLimit）。
+func (s *Server) cacheStatusPayload() map[string]any {
 	var used, files, limit int64
 	if s.cache != nil {
 		used, files, limit = s.cache.stats()
 	}
 	thumbUsed, thumbFiles, thumbLimit := s.thumbs.stats()
-	writeJSON(w, map[string]any{
+	return map[string]any{
 		"enabled": s.cache != nil || s.thumbs != nil,
 		// 三个旧字段保留给老前端：总量按两层合计，一眼能看出占了多少空间。
 		"bytes": used + thumbUsed, "files": files + thumbFiles, "limit": limit + thumbLimit,
 		"preview": map[string]any{"bytes": used, "files": files, "limit": limit},
 		"thumb":   map[string]any{"bytes": thumbUsed, "files": thumbFiles, "limit": thumbLimit},
-	})
+	}
+}
+
+// handleCacheLimit 调整预览缓存容量上限（MB）：preview_mb=原图缓存，thumb_mb=缩略图缓存。
+// 只写本机 config.json，调小后立刻按 LRU 淘汰最久没看的，不用重启。
+func (s *Server) handleCacheLimit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		PreviewMB *int `json:"preview_mb"`
+		ThumbMB   *int `json:"thumb_mb"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeErr(w, errors.New("参数不是有效的 JSON"))
+		return
+	}
+	if req.PreviewMB == nil && req.ThumbMB == nil {
+		writeErr(w, errors.New("缺少 preview_mb 或 thumb_mb"))
+		return
+	}
+	valid := func(name string, v int) error {
+		if v < cacheLimitMinMB || v > cacheLimitMaxMB {
+			return fmt.Errorf("%s上限要在 %d–%d MB 之间", name, cacheLimitMinMB, cacheLimitMaxMB)
+		}
+		return nil
+	}
+	if req.PreviewMB != nil {
+		if err := valid("原图缓存", *req.PreviewMB); err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	if req.ThumbMB != nil {
+		if err := valid("缩略图缓存", *req.ThumbMB); err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	if req.PreviewMB != nil {
+		s.cfg.PreviewCacheMB = *req.PreviewMB
+		s.cache.setLimit(int64(*req.PreviewMB) << 20)
+	}
+	if req.ThumbMB != nil {
+		s.cfg.ThumbCacheMB = *req.ThumbMB
+		s.thumbs.setLimit(int64(*req.ThumbMB) << 20)
+	}
+	if err := s.cfg.Save(); err != nil {
+		writeErr(w, fmt.Errorf("保存设置失败: %w", err))
+		return
+	}
+	writeJSON(w, s.cacheStatusPayload())
 }
 
 func (s *Server) handleCacheClear(w http.ResponseWriter, r *http.Request) {

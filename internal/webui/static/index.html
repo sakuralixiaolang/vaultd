@@ -88,6 +88,7 @@
 <div id="selBar" class="sel-bar hidden">
   <span id="selCount" class="sel-count">已选 0 项</span>
   <button id="btnMoveSel" class="primary tap">移动</button>
+  <button id="btnDownSel" class="ghost tap" title="把选中的文件和文件夹打包成 zip 下载">下载</button>
   <button id="btnRenameSel" class="ghost tap">重命名</button>
   <button id="btnDeleteSel" class="danger tap">删除</button>
   <button id="btnSelDone" class="ghost tap">完成</button>
@@ -397,6 +398,14 @@
         <div class="setting-row">
           <span class="sr-t"><b>缩略图</b><em id="cacheStatThumb">正在读取…</em></span>
           <span class="sr-t"><b>原图</b><em id="cacheStatPreview">正在读取…</em></span>
+        </div>
+        <div class="setting-row">
+          <span class="sr-t"><b>缩略图容量上限</b><em>超出后自动清理最久没看的</em></span>
+          <select id="selThumbLimit" class="select tap" title="缩略图缓存容量上限"></select>
+        </div>
+        <div class="setting-row">
+          <span class="sr-t"><b>原图容量上限</b><em>打开过的图片原图缓存</em></span>
+          <select id="selPreviewLimit" class="select tap" title="原图缓存容量上限"></select>
         </div>
         <div class="setting-row">
           <span class="sr-t"><b>合计</b><em id="cacheStat">正在读取…</em></span>
