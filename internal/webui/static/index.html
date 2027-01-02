@@ -392,7 +392,7 @@
         <div class="card-head">
           <div>
             <h3>预览缓存</h3>
-            <p class="sub">缩略图和打开过的原图都加密存在本机，第二次打开不再走云端；超出上限自动清理最久没看的。</p>
+            <p class="sub">缩略图、打开过的原图和看过的视频分段都加密存在本机，第二次打开不再走云端；超出上限自动清理最久没看的。</p>
           </div>
         </div>
         <div class="setting-row">
@@ -406,6 +406,10 @@
         <div class="setting-row">
           <span class="sr-t"><b>原图容量上限</b><em>打开过的图片原图缓存</em></span>
           <select id="selPreviewLimit" class="select tap" title="原图缓存容量上限"></select>
+        </div>
+        <div class="setting-row">
+          <span class="sr-t"><b>视频分段上限</b><em id="cacheStatVideo">正在读取…</em></span>
+          <select id="selVideoLimit" class="select tap" title="视频分段缓存上限"></select>
         </div>
         <div class="setting-row">
           <span class="sr-t"><b>合计</b><em id="cacheStat">正在读取…</em></span>

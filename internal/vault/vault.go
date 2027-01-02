@@ -228,6 +228,29 @@ func (v *Vault) Stat(ctx context.Context, remote string) (fs.Object, error) {
 	return v.f.NewObject(ctx, cleanRel(remote))
 }
 
+// StatInfo 返回解密后的真实大小，以及和 List 同一口径的修改时间
+// （时间索引里有同大小记录时用上传时记下的原始时间，和 List 的显示一致）。
+// 缩略图/原图缓存的键都基于 (路径, 大小, 时间)，所以列表里拿到的和单独查到的
+// 必须是同一组值，否则在列表里预热过的缓存，点开原图时会算出一个对不上的键。
+func (v *Vault) StatInfo(ctx context.Context, remote string) (int64, time.Time, error) {
+	rel := cleanRel(remote)
+	o, err := v.f.NewObject(ctx, rel)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	size := o.Size()
+	mt := o.ModTime(ctx)
+	if size > 0 {
+		v.loadMeta(ctx)
+		v.idxMu.Lock()
+		if m, ok := v.idx[path.Join("/", rel)]; ok && m.Size == size && m.MTime > 0 {
+			mt = time.Unix(m.MTime, 0)
+		}
+		v.idxMu.Unlock()
+	}
+	return size, mt, nil
+}
+
 // Upload 以流式方式写入一个对象；size 必须准确（浏览器上传时取 Content-Length）。
 // 分片内重传由上层决定，这里只做一次写入。
 func (v *Vault) Upload(ctx context.Context, remote string, r io.Reader, size int64) error {

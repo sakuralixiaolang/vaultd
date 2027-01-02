@@ -35,6 +35,9 @@ const (
 	thumbMaxMem    = 48 << 20
 	thumbMaxNum    = 600
 	thumbCacheTime = 90 * time.Second
+	// 视频首帧由手机端 WebView 抽帧后 POST 上来，统一存 320px 的 JPEG。
+	thumbFrameSize = 320
+	thumbFrameMax  = 512 << 10
 )
 
 var errThumbUnsupported = errors.New("这个格式暂不支持生成缩略图")
@@ -90,7 +93,8 @@ func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errors.New("缺少 path"))
 		return
 	}
-	if !thumbExtOK(remote) {
+	isVid := isVideoFile(remote)
+	if !thumbExtOK(remote) && !isVid {
 		writeThumbStatus(w, http.StatusUnsupportedMediaType, errThumbUnsupported)
 		return
 	}
@@ -116,17 +120,23 @@ func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 
-	obj, err := v.Stat(ctx, remote)
+	// 大小/时间先查 statMemo（列表刚播种过），命中缓存时不用先向云端 Stat。
+	size, mt, err := s.statInfo(ctx, v, remote)
 	if err != nil {
 		writeErr(w, fmt.Errorf("对象不存在: %w", err))
 		return
 	}
-	if obj.Size() > maxThumbSrc {
+	// 键里不带宽度：同一张原图只解码一次，其余宽度都从基准图缩。
+	base := previewKey(strings.Trim(remote, "/"), size, mt)
+	if isVid {
+		// 视频首帧是手机端抽的（POST /api/thumb/frame 存进来），这里只查有没有现成的。
+		s.serveVideoFrame(w, base, want)
+		return
+	}
+	if size > maxThumbSrc {
 		writeThumbStatus(w, http.StatusRequestEntityTooLarge, errors.New("图片太大，不生成缩略图"))
 		return
 	}
-	// 键里不带宽度：同一张原图只解码一次，其余宽度都从基准图缩。
-	base := previewKey(strings.Trim(remote, "/"), obj.Size(), obj.ModTime(ctx))
 	outKey := base + "|" + strconv.Itoa(want)
 	buildW := thumbBase
 	if want > thumbBase {
@@ -306,6 +316,69 @@ func serveThumb(w http.ResponseWriter, data []byte) {
 	h.Set("Content-Length", strconv.Itoa(len(data)))
 	h.Set("Cache-Control", fmt.Sprintf("private, max-age=%d", int(thumbCacheTime.Seconds())))
 	_, _ = w.Write(data)
+}
+
+// serveVideoFrame 返回已缓存的视频首帧：内存 → 缩略图磁盘缓存 → 都没有就 415，
+// 让前端知道该抽帧了（抽到后会 POST /api/thumb/frame 存回来）。
+func (s *Server) serveVideoFrame(w http.ResponseWriter, base string, want int) {
+	frameKey := base + "|vframe"
+	outKey := frameKey + "|" + strconv.Itoa(want)
+	if data, ok := thumbGet(outKey); ok {
+		serveThumb(w, data)
+		return
+	}
+	if s.thumbs != nil {
+		if raw, ok := s.thumbs.get(frameKey); ok {
+			data := raw
+			if want < thumbFrameSize {
+				if d, err := scaleExisting(raw, want); err == nil {
+					data = d
+				}
+			}
+			thumbPut(outKey, data)
+			serveThumb(w, data)
+			return
+		}
+	}
+	writeThumbStatus(w, http.StatusUnsupportedMediaType, errors.New("视频首帧还没抽过"))
+}
+
+// handleThumbFrame 存下手机端抽好的视频首帧 JPEG。走同一份缩略图磁盘缓存
+// （LRU、容量上限与缩略图共用），重进目录/冷启动/重开视频都不用重新抽帧。
+func (s *Server) handleThumbFrame(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	remote := r.URL.Query().Get("path")
+	if remote == "" || !isVideoFile(remote) {
+		writeErr(w, errors.New("只接受视频路径"))
+		return
+	}
+	s.waitReady(r.Context())
+	v, err := s.needVault()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	size, mt, err := s.statInfo(ctx, v, remote)
+	if err != nil {
+		writeErr(w, fmt.Errorf("对象不存在: %w", err))
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, thumbFrameMax+1))
+	if err != nil || len(data) < 4 || len(data) > thumbFrameMax || data[0] != 0xFF || data[1] != 0xD8 {
+		writeErr(w, errors.New("帧数据不是有效的 JPEG 或超过大小上限"))
+		return
+	}
+	base := previewKey(strings.Trim(remote, "/"), size, mt)
+	if s.thumbs != nil {
+		s.thumbs.put(base+"|vframe", data)
+	}
+	thumbPut(base+"|vframe|"+strconv.Itoa(thumbFrameSize), data)
+	writeJSON(w, map[string]any{"ok": true, "bytes": len(data)})
 }
 
 func thumbGet(key string) ([]byte, bool) {

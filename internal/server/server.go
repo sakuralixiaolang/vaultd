@@ -54,6 +54,11 @@ type Server struct {
 
 	cache  *diskCache // 解密后的原图预览
 	thumbs *diskCache // 缩略图基准图，网格/列表共用
+	vcache *diskCache // 视频分段缓存（看过的那几块 2MiB 分片）
+
+	// statMemo 短期记住 path → (大小, 修改时间)，让缓存命中时不用先问云端 Stat。
+	statMu   sync.Mutex
+	statMemo map[string]statMemoEntry
 
 	// 批量下载：POST 生成打包计划拿短 id，GET /api/download/zip?id= 再流式打包。
 	zipMu    sync.Mutex
@@ -67,6 +72,7 @@ func New(cfg *localcfg.Config, token string) *Server {
 		ready:  make(chan struct{}),
 		cache:  newPreviewCache(cfg.MasterKey, cacheLimitBytes(cfg.PreviewCacheMB, previewCacheLimit)),
 		thumbs: newThumbCache(cfg.MasterKey, cacheLimitBytes(cfg.ThumbCacheMB, thumbCacheLimit)),
+		vcache: newVideoCache(cfg.MasterKey, cacheLimitBytes(cfg.VideoCacheMB, videoCacheLimit)),
 	}
 	go func() {
 		s.reload(context.Background())
@@ -101,6 +107,7 @@ func (s *Server) reload(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.keyMismatch = false
+	s.memoClear() // 换配置/重建密文库后旧的 Stat 记忆不再可信
 	if !s.cfg.Configured() {
 		if s.v != nil {
 			s.v.Close()
@@ -166,6 +173,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/upload", s.guard(s.handleUpload))
 	mux.HandleFunc("/api/stream", s.guard(s.handleStream))
 	mux.HandleFunc("/api/thumb", s.guard(s.handleThumb))
+	mux.HandleFunc("/api/thumb/frame", s.guard(s.handleThumbFrame))
 	mux.HandleFunc("/api/setup", s.guard(s.handleSetup))
 	mux.HandleFunc("/api/delete", s.guard(s.handleDelete))
 	mux.HandleFunc("/api/mkdir", s.guard(s.handleMkdir))
@@ -294,6 +302,13 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		entries = kept
 	}
+	// 列表已经把每个文件的大小/时间带回来了，顺手记进 statMemo：
+	// 接下来这一屏的缩略图请求、点开原图都不用再向云端 Stat。
+	for _, e := range entries {
+		if !e.Dir {
+			s.memoRemember(e.Path, e.Size, e.ModTime)
+		}
+	}
 	writeJSON(w, map[string]any{"path": "/" + vaultPath(dir), "entries": entries})
 }
 
@@ -325,6 +340,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fmt.Errorf("上传失败: %w", err))
 		return
 	}
+	s.memoForget(remote) // 内容变了，旧的 Stat 记忆作废
 	writeJSON(w, map[string]any{"ok": true, "path": path.Join("/", remote), "size": size})
 }
 
@@ -361,12 +377,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 	defer cancel()
 
-	o, err := v.Stat(ctx, remote)
+	// 大小和修改时间先看 statMemo（列表刚播种过），命中缓存时不用先向云端 Stat。
+	size, mt, err := s.statInfo(ctx, v, remote)
 	if err != nil {
 		writeErr(w, fmt.Errorf("对象不存在: %w", err))
 		return
 	}
-	size := o.Size()
 
 	h := w.Header()
 	h.Set("Accept-Ranges", "bytes")
@@ -408,7 +424,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			r.URL.Query().Get("dl") != "1" && isPreviewImage(remote) && size <= previewCacheMaxFile
 		var key string
 		if cacheable {
-			key = previewKey(remote, size, o.ModTime(ctx))
+			key = previewKey(remote, size, mt)
 			if plain, ok := s.cache.get(key); ok {
 				_, _ = w.Write(plain)
 				return
@@ -434,6 +450,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
 	h.Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+	// 视频播放/拖动：按 2MiB 分块缓存，已经看过的那几块直接从本机读，
+	// 不再向云端发 Range；没看过的块取一次就顺手存下来。
+	if s.vcache != nil && r.Method == http.MethodGet && isVideoFile(remote) && r.URL.Query().Get("dl") != "1" {
+		w.WriteHeader(http.StatusPartialContent)
+		s.writeVideoRange(w, r, v, remote, size, mt, start, end)
+		return
+	}
 	w.WriteHeader(http.StatusPartialContent)
 	rc, err := v.OpenRange(ctx, remote, start, end)
 	if err != nil {
@@ -462,6 +485,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	s.memoForget(r.URL.Query().Get("path"))
 	writeJSON(w, map[string]any{"ok": true})
 }
 
@@ -529,6 +553,8 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	s.memoForget(req.From)
+	s.memoForget(req.To)
 	writeJSON(w, map[string]any{"ok": true, "from": req.From, "to": req.To})
 }
 
@@ -540,24 +566,27 @@ func (s *Server) handleCacheStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.cacheStatusPayload())
 }
 
-// cacheStatusPayload 汇总两层缓存的用量与当前上限（上限可调，见 handleCacheLimit）。
+// cacheStatusPayload 汇总三层缓存的用量与当前上限（上限可调，见 handleCacheLimit）：
+// 缩略图（含视频首帧）、原图预览、视频分段。
 func (s *Server) cacheStatusPayload() map[string]any {
 	var used, files, limit int64
 	if s.cache != nil {
 		used, files, limit = s.cache.stats()
 	}
 	thumbUsed, thumbFiles, thumbLimit := s.thumbs.stats()
+	videoUsed, videoFiles, videoLimit := s.vcache.stats()
 	return map[string]any{
-		"enabled": s.cache != nil || s.thumbs != nil,
-		// 三个旧字段保留给老前端：总量按两层合计，一眼能看出占了多少空间。
-		"bytes": used + thumbUsed, "files": files + thumbFiles, "limit": limit + thumbLimit,
+		"enabled": s.cache != nil || s.thumbs != nil || s.vcache != nil,
+		// 三个旧字段保留给老前端：总量按三层合计，一眼能看出占了多少空间。
+		"bytes": used + thumbUsed + videoUsed, "files": files + thumbFiles + videoFiles, "limit": limit + thumbLimit + videoLimit,
 		"preview": map[string]any{"bytes": used, "files": files, "limit": limit},
 		"thumb":   map[string]any{"bytes": thumbUsed, "files": thumbFiles, "limit": thumbLimit},
+		"video":   map[string]any{"bytes": videoUsed, "files": videoFiles, "limit": videoLimit},
 	}
 }
 
-// handleCacheLimit 调整预览缓存容量上限（MB）：preview_mb=原图缓存，thumb_mb=缩略图缓存。
-// 只写本机 config.json，调小后立刻按 LRU 淘汰最久没看的，不用重启。
+// handleCacheLimit 调整缓存容量上限（MB）：preview_mb=原图缓存，thumb_mb=缩略图缓存，
+// video_mb=视频分段缓存。只写本机 config.json，调小后立刻按 LRU 淘汰最久没看的，不用重启。
 func (s *Server) handleCacheLimit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -566,13 +595,14 @@ func (s *Server) handleCacheLimit(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		PreviewMB *int `json:"preview_mb"`
 		ThumbMB   *int `json:"thumb_mb"`
+		VideoMB   *int `json:"video_mb"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
 		writeErr(w, errors.New("参数不是有效的 JSON"))
 		return
 	}
-	if req.PreviewMB == nil && req.ThumbMB == nil {
-		writeErr(w, errors.New("缺少 preview_mb 或 thumb_mb"))
+	if req.PreviewMB == nil && req.ThumbMB == nil && req.VideoMB == nil {
+		writeErr(w, errors.New("缺少 preview_mb、thumb_mb 或 video_mb"))
 		return
 	}
 	valid := func(name string, v int) error {
@@ -593,6 +623,12 @@ func (s *Server) handleCacheLimit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.VideoMB != nil {
+		if err := valid("视频缓存", *req.VideoMB); err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
 	if req.PreviewMB != nil {
 		s.cfg.PreviewCacheMB = *req.PreviewMB
 		s.cache.setLimit(int64(*req.PreviewMB) << 20)
@@ -600,6 +636,10 @@ func (s *Server) handleCacheLimit(w http.ResponseWriter, r *http.Request) {
 	if req.ThumbMB != nil {
 		s.cfg.ThumbCacheMB = *req.ThumbMB
 		s.thumbs.setLimit(int64(*req.ThumbMB) << 20)
+	}
+	if req.VideoMB != nil {
+		s.cfg.VideoCacheMB = *req.VideoMB
+		s.vcache.setLimit(int64(*req.VideoMB) << 20)
 	}
 	if err := s.cfg.Save(); err != nil {
 		writeErr(w, fmt.Errorf("保存设置失败: %w", err))
@@ -613,13 +653,16 @@ func (s *Server) handleCacheClear(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.cache == nil && s.thumbs == nil {
+	if s.cache == nil && s.thumbs == nil && s.vcache == nil {
 		writeJSON(w, map[string]any{"ok": true})
 		return
 	}
-	// 两层一起清：用户点「清理缓存」不会希望还剩一半缩略图占着空间。
+	// 三层一起清：用户点「清理缓存」不会希望还剩一半缩略图/视频分段占着空间。
 	err := s.cache.clear()
 	if e := s.thumbs.clear(); err == nil {
+		err = e
+	}
+	if e := s.vcache.clear(); err == nil {
 		err = e
 	}
 	if err != nil {

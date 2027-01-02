@@ -231,7 +231,9 @@ function goTo(dir, opts) {
   }
   if (folderUnlocked && !isPrivatePath(dir)) folderUnlocked = false;
   saveScroll();
+  const prevCwd = state.cwd;
   state.cwd = dir || "";
+  if (state.cwd !== prevCwd) viewMemClear(); // 换了目录：查看器的内存图片缓存作废，别白占内存
   state.navSeq++;
   state.pendingScroll = true;
   saveCwd();
@@ -770,17 +772,33 @@ function pumpVideoThumbs() {
   }
 }
 
+const vidThumbW = (cls) => (cls === "row-vid" ? 120 : 320);
+
 function attachVideoThumb(host, e, cls) {
   if (!host || vidThumbBudget <= 0) return;
   vidThumbBudget--;
-  const gen = vidGen;
-  vidQueue.push({
-    gen,
-    run: (release) => {
-      try { startVideoThumb(host, e, cls, release); } catch (_) { release(); }
-    },
-  });
-  pumpVideoThumbs();
+  // 先问网关有没有缓存的抽帧（以前抽过就落盘了）：有就直接显示，一行视频流都不用拉。
+  // 没缓存（415）才排进抽帧队列，抽到后再回存网关，下次直接命中。
+  const cached = new Image();
+  cached.decoding = "async";
+  cached.className = cls;
+  cached.onload = () => {
+    if (!host.isConnected) return;
+    host.classList.add("filled");
+    host.prepend(cached);
+  };
+  cached.onerror = () => {
+    if (!host.isConnected) return;
+    const gen = vidGen;
+    vidQueue.push({
+      gen,
+      run: (release) => {
+        try { startVideoThumb(host, e, cls, release); } catch (_) { release(); }
+      },
+    });
+    pumpVideoThumbs();
+  };
+  cached.src = "/api/thumb?w=" + vidThumbW(cls) + "&path=" + encodeURIComponent(e.path);
 }
 
 function startVideoThumb(host, e, cls, release) {
@@ -802,7 +820,8 @@ function startVideoThumb(host, e, cls, release) {
     clearTimeout(hard);
     const side = Math.min(v.videoWidth || 0, v.videoHeight || 0);
     if (side && v.readyState >= 2) {
-      const size = cls === "row-vid" ? 120 : 320;
+      // 统一按 320 存：列表行也用同一张，CSS 会缩到 120，回存缓存后各处共用
+      const size = 320;
       const c = document.createElement("canvas");
       c.width = c.height = size;
       c.className = cls;
@@ -810,6 +829,17 @@ function startVideoThumb(host, e, cls, release) {
         c.getContext("2d").drawImage(v, (v.videoWidth - side) / 2, (v.videoHeight - side) / 2, side, side, 0, 0, size, size);
         host.classList.add("filled");
         host.prepend(c);
+        // 抽到的帧回存网关（缩略图磁盘缓存）：重进目录、冷启动、打开查看器都不必再抽
+        try {
+          c.toBlob((blob) => {
+            if (!blob) return;
+            fetch("/api/thumb/frame?path=" + encodeURIComponent(e.path), {
+              method: "POST",
+              headers: { "Content-Type": "image/jpeg" },
+              body: blob,
+            }).catch(() => {});
+          }, "image/jpeg", 0.82);
+        } catch (_) { /* toBlob 不可用就只当本次显示 */ }
       } catch (_) { /* 抽帧失败就保留原来的图标 */ }
     }
     try { v.pause(); } catch (_) {}
@@ -1440,6 +1470,146 @@ function openDir(name) {
 
 // ---------- 查看器：左右切图 / 双击缩放 / Range 播放 ----------
 
+// ---------- 查看器图片体验 ----------
+//
+// 1) 已看过的原图留在内存（blob URL，LRU 上限 96MB）：左右滑回去秒开，不再走网关；
+// 2) 打开新图先用已缓存的缩略图占位（网格里刚看过，一般立刻有画面），全图到了再换上；
+// 3) 看完当前图后后台预取相邻几张（下一张最优先），滑过去时已在内存里。
+const VIEW_MEM_MAX = 96 << 20;
+const viewImgMem = new Map(); // path -> { url, bytes, at }
+const viewInflight = new Map(); // path -> Promise<blobURL>，前台/预取共用同一次请求
+const viewQueue = []; // 待预取的相邻图片 entry
+let viewImgBytes = 0;
+let viewPrefetchBusy = false;
+let viewerSeq = 0;
+
+function viewMemTouch(path) {
+  const it = viewImgMem.get(path);
+  if (!it) return "";
+  it.at = Date.now();
+  return it.url;
+}
+
+function viewMemPut(path, blob) {
+  if (!blob || !blob.size) return "";
+  const old = viewImgMem.get(path);
+  if (old) {
+    URL.revokeObjectURL(old.url);
+    viewImgBytes -= old.bytes;
+    viewImgMem.delete(path);
+  }
+  const url = URL.createObjectURL(blob);
+  viewImgMem.set(path, { url, bytes: blob.size, at: Date.now() });
+  viewImgBytes += blob.size;
+  // 按最久未用淘汰；正在看的那张（刚插入的）至少保留
+  while (viewImgBytes > VIEW_MEM_MAX && viewImgMem.size > 1) {
+    let oldestPath = "";
+    let oldestAt = Infinity;
+    for (const [p, it] of viewImgMem) {
+      if (p !== path && it.at < oldestAt) {
+        oldestAt = it.at;
+        oldestPath = p;
+      }
+    }
+    if (!oldestPath) break;
+    const it = viewImgMem.get(oldestPath);
+    URL.revokeObjectURL(it.url);
+    viewImgBytes -= it.bytes;
+    viewImgMem.delete(oldestPath);
+  }
+  return url;
+}
+
+function viewMemClear() {
+  for (const it of viewImgMem.values()) URL.revokeObjectURL(it.url);
+  viewImgMem.clear();
+  viewImgBytes = 0;
+  viewQueue.length = 0;
+}
+
+// fetchViewBlob 取一张原图的 blob URL：内存里有就直接用；否则复用同一次网络请求。
+function fetchViewBlob(e) {
+  const mem = viewMemTouch(e.path);
+  if (mem) return Promise.resolve(mem);
+  let p = viewInflight.get(e.path);
+  if (!p) {
+    p = fetch("/api/stream?path=" + encodeURIComponent(e.path), { cache: "no-store" })
+      .then((r) => {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.blob();
+      })
+      .then((blob) => viewMemPut(e.path, blob))
+      .finally(() => viewInflight.delete(e.path));
+    viewInflight.set(e.path, p);
+  }
+  return p;
+}
+
+// prefetchNeighborImages 后台预取相邻图片：下一张 → 上一张 → 再下一张。
+function prefetchNeighborImages(seq) {
+  if (seq !== viewerSeq) return;
+  const { items, index } = state.viewer;
+  for (const i of [index + 1, index - 1, index + 2]) {
+    const it = items[i];
+    if (!it || !isImage(it.name)) continue;
+    if (viewImgMem.has(it.path) || viewInflight.has(it.path)) continue;
+    if (viewQueue.some((q) => q.path === it.path)) continue;
+    if (it.size > 40 * 1024 * 1024) continue; // 特大图不预取，避免白占内存
+    viewQueue.push(it);
+  }
+  pumpViewPrefetch();
+}
+
+async function pumpViewPrefetch() {
+  if (viewPrefetchBusy) return;
+  viewPrefetchBusy = true;
+  try {
+    while (viewQueue.length) {
+      const it = viewQueue.shift();
+      if (viewImgMem.has(it.path) || viewInflight.has(it.path)) continue;
+      try {
+        await fetchViewBlob(it);
+      } catch (_) { /* 预取失败无所谓，真滑到那张时会走正常加载 */ }
+    }
+  } finally {
+    viewPrefetchBusy = false;
+  }
+}
+
+function showViewerImage(e, img, seq) {
+  // 1) 内存里已有：秒开
+  const mem = viewMemTouch(e.path);
+  if (mem) {
+    img.src = mem;
+    img.classList.add("ready");
+    prefetchNeighborImages(seq);
+    return;
+  }
+  // 2) 先用已缓存的缩略图垫着：有画面总比黑屏强
+  img.classList.add("ph");
+  img.src = thumbURL(e, 400);
+  img.onerror = () => {
+    img.onerror = null;
+    img.classList.remove("ph");
+    img.removeAttribute("src");
+  };
+  // 3) 全图到了换成 blob（已进内存缓存，回滑不再重下）
+  fetchViewBlob(e).then((url) => {
+    if (seq !== viewerSeq) return; // 已切到别的图：只入缓存，不动界面
+    img.onerror = null;
+    img.onload = () => {
+      img.classList.remove("ph");
+      img.classList.add("ready");
+    };
+    img.src = url;
+    prefetchNeighborImages(seq);
+  }).catch((err) => {
+    if (seq !== viewerSeq) return;
+    img.classList.remove("ph");
+    if (!img.getAttribute("src")) toast("原图加载失败：" + err.message);
+  });
+}
+
 function viewerItems() {
   return sortedEntries().filter((e) => !e.dir && (isImage(e.name) || isVideo(e.name)));
 }
@@ -1496,6 +1666,7 @@ function renderFileDetail(e) {
 }
 
 function renderViewer() {
+  const seq = ++viewerSeq;
   const { items, index } = state.viewer;
   const e = items[index];
   if (!e) return closeViewer();
@@ -1519,15 +1690,19 @@ function renderViewer() {
     v.preload = "metadata";
     v.autoplay = true;
     v.playsInline = true;
+    // 已缓存的视频首帧当封面：云端还没把视频流送出来之前先有画面（没缓存时浏览器自动忽略）
+    v.poster = "/api/thumb?w=320&path=" + encodeURIComponent(e.path);
     v.src = "/api/stream?path=" + encodeURIComponent(e.path);
     body.appendChild(v);
     attachSeekProbe(v);
   } else if (isImage(e.name)) {
     const img = document.createElement("img");
-    img.src = "/api/stream?path=" + encodeURIComponent(e.path);
+    img.className = "v-img";
     img.alt = e.name;
+    img.decoding = "async";
     body.appendChild(img);
     attachImageGestures(body, img);
+    showViewerImage(e, img, seq);
   } else {
     const a = document.createElement("a");
     a.href = "/api/stream?path=" + encodeURIComponent(e.path);
@@ -1618,6 +1793,7 @@ function attachSeekProbe(v) {
 }
 
 function closeViewer() {
+  viewerSeq++; // 让还没回来的原图加载结果失效，别再往已清空的查看器里塞
   $("viewer").classList.add("hidden");
   $("viewerBody").innerHTML = "";
   $("viewerBody").classList.remove("zoomed");
@@ -1752,11 +1928,14 @@ document.addEventListener("keydown", (ev) => {
 });
 
 
-// 预览缓存容量上限可调：缩略图 / 原图各一份，选了就写进本机 config.json，立即按新上限淘汰。
+// 预览缓存容量上限可调：缩略图 / 原图 / 视频分段各一份，选了就写进本机 config.json，立即按新上限淘汰。
 const CACHE_LIMIT_PRESETS = {
   thumb: [64, 128, 192, 256, 384, 512],
   preview: [128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096],
+  video: [64, 128, 256, 512, 1024, 2048, 4096],
 };
+const CACHE_LIMIT_FIELD = { thumb: "thumb_mb", preview: "preview_mb", video: "video_mb" };
+const CACHE_LIMIT_NAME = { thumb: "缩略图", preview: "原图", video: "视频分段" };
 function fmtMB(v) {
   return v >= 1024 ? (v % 1024 === 0 ? v / 1024 : (v / 1024).toFixed(1)) + " GB" : v + " MB";
 }
@@ -1768,15 +1947,14 @@ function fillLimitSelect(sel, presets, mb) {
 }
 async function saveCacheLimit(kind, mb) {
   if (!mb) return;
-  const body = kind === "thumb" ? { thumb_mb: mb } : { preview_mb: mb };
   showBusy("正在调整缓存上限…");
   try {
     await api("/api/cache/limit", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ [CACHE_LIMIT_FIELD[kind]]: mb }),
     });
-    toast((kind === "thumb" ? "缩略图" : "原图") + "缓存上限已改为 " + fmtMB(mb), "ok");
+    toast(CACHE_LIMIT_NAME[kind] + "缓存上限已改为 " + fmtMB(mb), "ok");
   } catch (err) {
     toast("调整失败：" + err.message);
   } finally {
@@ -1786,6 +1964,7 @@ async function saveCacheLimit(kind, mb) {
 }
 $("selThumbLimit").addEventListener("change", (ev) => saveCacheLimit("thumb", parseInt(ev.target.value, 10)));
 $("selPreviewLimit").addEventListener("change", (ev) => saveCacheLimit("preview", parseInt(ev.target.value, 10)));
+$("selVideoLimit").addEventListener("change", (ev) => saveCacheLimit("video", parseInt(ev.target.value, 10)));
 
 // 设置面板切成「接入 / 备份 / 界面」三页，避免一屏滚到底
 async function loadCacheStatus() {
@@ -1794,24 +1973,29 @@ async function loadCacheStatus() {
     const line = (o) => (c.enabled && o ? `${fmtSize(o.bytes)} / ${fmtSize(o.limit)} · ${o.files} 个` : "未启用");
     $("cacheStatThumb").textContent = line(c.thumb);
     $("cacheStatPreview").textContent = line(c.preview);
+    $("cacheStatVideo").textContent = c.enabled && c.video
+      ? `已用 ${fmtSize(c.video.bytes)} / ${fmtSize(c.video.limit)} · ${c.video.files} 块`
+      : "未启用";
     $("cacheStat").textContent = c.enabled
       ? `${fmtSize(c.bytes)} / ${fmtSize(c.limit)}`
       : "未启用";
     if (c.enabled) {
       if (c.thumb && c.thumb.limit) fillLimitSelect($("selThumbLimit"), CACHE_LIMIT_PRESETS.thumb, Math.round(c.thumb.limit / (1 << 20)));
       if (c.preview && c.preview.limit) fillLimitSelect($("selPreviewLimit"), CACHE_LIMIT_PRESETS.preview, Math.round(c.preview.limit / (1 << 20)));
+      if (c.video && c.video.limit) fillLimitSelect($("selVideoLimit"), CACHE_LIMIT_PRESETS.video, Math.round(c.video.limit / (1 << 20)));
     }
   } catch (err) {
     $("cacheStat").textContent = "读取失败：" + err.message;
     $("cacheStatThumb").textContent = "—";
     $("cacheStatPreview").textContent = "—";
+    $("cacheStatVideo").textContent = "—";
   }
 }
 async function clearCache() {
   showBusy("正在清理缓存…");
   try {
     await api("/api/cache/clear", { method: "POST" });
-    toast("缓存已清空（缩略图 + 原图）", "ok");
+    toast("缓存已清空（缩略图 + 原图 + 视频分段）", "ok");
     await loadCacheStatus();
   } catch (err) {
     toast("清理失败：" + err.message);

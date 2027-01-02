@@ -32,6 +32,11 @@ const (
 	// 两种缓存目录都放在 os.TempDir() 下：安卓上它已被指到 App 私有 files/tmp。
 	cacheKindPreview = "preview-cache"
 	cacheKindThumb   = "thumb-cache"
+	// 视频分段缓存：播放/拖动看过的那几块（2MiB 一块）解密后加密落盘，
+	// 再看同一段直接从本机读，不再走云端 Range。
+	cacheKindVideo  = "video-cache"
+	videoCacheLimit = 256 << 20
+	videoChunkSize  = 2 << 20
 
 	// 容量上限可由用户在「设置 → 外观 → 预览缓存」里调（MB）。
 	cacheLimitMinMB = 32
@@ -77,6 +82,11 @@ func newPreviewCache(masterKey string, limit int64) *diskCache {
 
 func newThumbCache(masterKey string, limit int64) *diskCache {
 	return newDiskCache(cacheKindThumb, masterKey, limit, thumbCacheMaxFile)
+}
+
+// newVideoCache 的 maxFile 就是块大小：一块刚好 2MiB，不会超。
+func newVideoCache(masterKey string, limit int64) *diskCache {
+	return newDiskCache(cacheKindVideo, masterKey, limit, videoChunkSize)
 }
 
 // setLimit 调整容量上限；调小后立即按 LRU 淘汰到上限的 90% 以内。
